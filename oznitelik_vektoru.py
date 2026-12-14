@@ -82,13 +82,43 @@ def lbp_histogrami(gri):
     return h / h.sum()
 
 
-HOG = cv2.HOGDescriptor((64, 64), (16, 16), (8, 8), (8, 8), 9)
+def hog_vektoru(gri, boyut=64, hucre=8, blok=2, yon=9):
+    """HOG (Dalal & Triggs), NumPy ile:
+    1) ROI 64x64'e olceklenir, [-1, 0, 1] turev filtresiyle gx ve gy hesaplanir.
+    2) Her pikselin gradyan yonu 0-180 derece (isaretsiz) araliginda; 9 yon kutusuna, buyuklugu kadar oy verir.
+       Oy, komsu iki kutu arasinda uzakliga gore bolunur (dogrusal interpolasyon).
+    3) 8x8 hucrelerin her birinde 9 kutulu histogram: 8 x 8 hucre.
+    4) 2x2 hucrelik bloklar birer hucre kaydirilarak gezilir; her blok L2-Hys ile normalize edilir
+       (L2 normalize, 0.2'de kirp, tekrar normalize). Boylece isik ve kontrast farki azalir.
+    Boyut: 7 x 7 blok x 4 hucre x 9 yon = 1764"""
+    g = cv2.resize(gri, (boyut, boyut), interpolation=cv2.INTER_AREA).astype(np.float64)
+    gx = np.zeros_like(g)
+    gy = np.zeros_like(g)
+    gx[:, 1:-1] = g[:, 2:] - g[:, :-2]
+    gy[1:-1, :] = g[2:, :] - g[:-2, :]
+    buyukluk = np.hypot(gx, gy)
+    aci = np.rad2deg(np.arctan2(gy, gx)) % 180
 
+    genislik = 180 / yon
+    konum = aci / genislik - 0.5          # kutu merkezleri 10, 30, ..., 170 derece
+    alt = np.floor(konum).astype(int)
+    oran = konum - alt
+    alt_kutu, ust_kutu = alt % yon, (alt + 1) % yon
 
-def hog_vektoru(gri):
-    """ROI 64x64'e olceklenir. 8x8 hucrelerde 9 yonlu gradyan histogrami, 2x2 hucrelik bloklarda normalizasyon:
-    7 x 7 blok x 4 hucre x 9 yon = 1764 boyut"""
-    return HOG.compute(cv2.resize(gri, (64, 64), interpolation=cv2.INTER_AREA)).flatten().astype(np.float64)
+    n = boyut // hucre
+    hist = np.zeros((n, n, yon))
+    hy, hx = np.indices(g.shape) // hucre
+    np.add.at(hist, (hy, hx, alt_kutu), buyukluk * (1 - oran))
+    np.add.at(hist, (hy, hx, ust_kutu), buyukluk * oran)
+
+    bloklar = []
+    for i in range(n - blok + 1):
+        for j in range(n - blok + 1):
+            v = hist[i: i + blok, j: j + blok].ravel()
+            v = v / np.sqrt((v * v).sum() + 1e-6)
+            v = np.minimum(v, 0.2)
+            bloklar.append(v / np.sqrt((v * v).sum() + 1e-6))
+    return np.concatenate(bloklar)
 
 
 DIGER_ADLARI = ["ortalama", "std", "çarpıklık", "entropi", "kenar yoğunluğu"] + [f"Hu{i + 1}" for i in range(7)]
@@ -110,7 +140,11 @@ def diger_oznitelikler(gri):
 
 def vektorler(img, kutu):
     x, y, w, h = kutu
-    roi = img[y: y + h, x: x + w]
+    return vektorler_roi(img[y: y + h, x: x + w])
+
+
+def vektorler_roi(roi):
+    """bir ROI'nin (renkli, BGR) dort oznitelik vektoru"""
     gri = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     return {
         "renk": renk_histogrami(roi),
@@ -184,23 +218,26 @@ def ortusuyor(a, b):
 
 
 def diger_kutu_bul(integral, kutu, yasak, rng):
-    """bicak kutusuyla ayni boyutta, hicbir bicakla ve secilmis diger kutularla cakismayan,
-    bos (beyaz) olmayan bir bolge. Adaylar 8 piksellik izgarada, aralarindan rastgele (sabit tohum) biri secilir.
+    """bicak kutusuyla ayni en-boy oraninda, hicbir bicakla ve secilmis diger kutularla cakismayan,
+    bos (beyaz) olmayan bir bolge. Once ayni boyut denenir; buyuk bicak kutularina yer kalmadiysa
+    kutu 0.75, 0.5, 0.35 oraninda kucultulur (oznitelikler normalize oldugu icin boyut onemli degil).
+    Adaylar 8 piksellik izgarada, aralarindan rastgele (sabit tohum) biri secilir.
     Pencere ortalamasi integral goruntuden 4 islemle bulunur."""
     H, W = integral.shape[0] - 1, integral.shape[1] - 1
-    _, _, w, h = kutu
-    adaylar = []
-    for y in range(0, H - h + 1, 8):
-        for x in range(0, W - w + 1, 8):
-            aday = (x, y, w, h)
-            if any(ortusuyor(aday, k) for k in yasak):
-                continue
-            toplam = integral[y + h, x + w] - integral[y, x + w] - integral[y + h, x] + integral[y, x]
-            if toplam / (w * h) < 220:  # ortalamasi beyaza yakinsa bos alan
-                adaylar.append(aday)
-    if not adaylar:
-        return None
-    return adaylar[int(rng.integers(len(adaylar)))]
+    for olcek in (1.0, 0.75, 0.5, 0.35):
+        w, h = max(int(kutu[2] * olcek), 16), max(int(kutu[3] * olcek), 16)
+        adaylar = []
+        for y in range(0, H - h + 1, 8):
+            for x in range(0, W - w + 1, 8):
+                aday = (x, y, w, h)
+                if any(ortusuyor(aday, k) for k in yasak):
+                    continue
+                toplam = integral[y + h, x + w] - integral[y, x + w] - integral[y + h, x] + integral[y, x]
+                if toplam / (w * h) < 220:  # ortalamasi beyaza yakinsa bos alan
+                    adaylar.append(aday)
+        if adaylar:
+            return adaylar[int(rng.integers(len(adaylar)))]
+    return None
 
 
 def roileri_hazirla():
@@ -257,14 +294,21 @@ def cubuk_grafik(v, baslik, renk=(80, 80, 80), W=480, H=140):
     return out
 
 
+def etiketle(img, yazi):
+    bant = np.full((20, img.shape[1], 3), 255, np.uint8)
+    cv2.putText(bant, yazi, (4, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
+    return np.vstack([bant, img])
+
+
 def ornek_gorsel(img, kutu, v, dosya):
     """bir ROI'nin kendisi, LBP kod goruntusu ve histogramlari tek gorselde"""
     x, y, w, h = kutu
     roi = img[y: y + h, x: x + w]
     gri = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    olcek = 140 / max(h, 1)
-    boyut = (max(int(w * olcek), 1), 140)
-    sol = np.hstack([cv2.resize(roi, boyut), cv2.cvtColor(cv2.resize(np.uint8(lbp_kodlari(gri)), boyut), cv2.COLOR_GRAY2BGR)])
+    olcek = min(460 / max(w, 1), 270 / max(h, 1))  # ROI ve LBP kod goruntusu ust uste, 460x270'lik kutuya sigdirilir
+    boyut = (max(int(w * olcek), 1), max(int(h * olcek), 1))
+    lbp_img = cv2.cvtColor(cv2.resize(np.uint8(lbp_kodlari(gri)), boyut, interpolation=cv2.INTER_NEAREST), cv2.COLOR_GRAY2BGR)
+    sol = np.vstack([etiketle(cv2.resize(roi, boyut), "ROI"), etiketle(lbp_img, "LBP kod goruntusu")])
     renk = np.vstack([
         cubuk_grafik(v["renk"][0:16], "renk hist. B", (200, 60, 0)),
         cubuk_grafik(v["renk"][16:32], "renk hist. G", (0, 150, 0)),
@@ -278,7 +322,7 @@ def ornek_gorsel(img, kutu, v, dosya):
 
 
 def matris_gorseli(D, siniflar, dosya, hucre=12):
-    """uzaklik matrisi; ROI'ler once bicaklar sonra digerleri olacak sekilde sirali. Koyu = yakin."""
+    """uzaklik matrisi; ROI'ler once bicaklar sonra digerleri olacak sekilde sirali. Acik (sari) = yakin, koyu = uzak."""
     sira = [i for i, s in enumerate(siniflar) if s == "bıçak"] + [i for i, s in enumerate(siniflar) if s != "bıçak"]
     M = D[np.ix_(sira, sira)]
     g = np.uint8(255 * (M - M.min()) / (M.max() - M.min() + 1e-12))
@@ -288,6 +332,36 @@ def matris_gorseli(D, siniflar, dosya, hucre=12):
     cv2.line(renkli, (nb, 0), (nb, renkli.shape[0]), (255, 255, 255), 1)
     cv2.line(renkli, (0, nb), (renkli.shape[1], nb), (255, 255, 255), 1)
     cv2.imwrite(dosya, renkli)
+
+
+def tamamla(v, ort, std):
+    """'diger' vektorunu veri setinin ortalama ve sapmasiyla standartlastirir, birlesik vektoru olusturur.
+    Birlesikte her parca L2 normalize edilip eklenir, boylece uzun HOG vektoru digerlerini bastirmaz."""
+    v["diger_z"] = (v["diger"] - ort) / std
+    v["birlesik"] = np.concatenate([l2(v[k]) for k in ("renk", "lbp", "hog", "diger_z")])
+    return v
+
+
+def donusumler(roi, rng):
+    """ROI'nin degistirilmis kopyalari: ayni icerik, farkli cekim kosulu"""
+    h, w = roi.shape[:2]
+    M = cv2.getRotationMatrix2D(((w - 1) / 2, (h - 1) / 2), 15, 1.0)
+    gurultu = roi.astype(np.float64) + rng.normal(0, 10, roi.shape)
+    return {
+        "Karartma (0,7·I)": cv2.convertScaleAbs(roi, alpha=0.7),
+        "Gürültü (σ = 10)": np.uint8(np.clip(gurultu, 0, 255)),
+        "Döndürme 15°": cv2.warpAffine(roi, M, (w, h), borderMode=cv2.BORDER_REPLICATE),
+        "Döndürme 90°": cv2.rotate(roi, cv2.ROTATE_90_CLOCKWISE),
+        "Ölçek ½": cv2.resize(roi, (max(w // 2, 8), max(h // 2, 8)), interpolation=cv2.INTER_AREA),
+    }
+
+
+OZNITELIKLER = (("renk", "Renk histogramı"), ("lbp", "LBP histogramı"), ("hog", "HOG"),
+                ("diger_z", "Diğer (standart)"), ("birlesik", "Birleşik"))
+
+
+def olcut_uygun(anahtar, olcut_adi):
+    return not (olcut_adi in HISTOGRAM_OLCUTLERI and anahtar in ("diger_z", "birlesik"))  # negatif deger var
 
 
 def calistir():
@@ -314,9 +388,7 @@ def calistir():
     diger = np.array([r["v"]["diger"] for r in rois])
     ort, std = diger.mean(0), diger.std(0) + 1e-9
     for r in rois:
-        r["v"]["diger_z"] = (r["v"]["diger"] - ort) / std
-        # birlesik vektor: her parca L2 normalize edilip eklenir, boylece uzun HOG vektoru digerlerini bastirmaz
-        r["v"]["birlesik"] = np.concatenate([l2(r["v"][k]) for k in ("renk", "lbp", "hog", "diger_z")])
+        tamamla(r["v"], ort, std)
 
     n_bicak = siniflar.count("bıçak")
     yaz("# Öznitelik vektörleri: program çıktısı")
@@ -353,22 +425,52 @@ def calistir():
         f"ki-kare bizim {ki_kare(a, b):.6f}, OpenCV (HISTCMP_CHISQR_ALT / 4) {cv_kikare:.6f}.")
     yaz()
 
+    # dayaniklilik: degistirilmis ROI, 32 ROI arasinda kendi aslini en yakin olarak buluyor mu
+    rng = np.random.default_rng(1)
+    sorgular = {}
+    for i, r in enumerate(rois):
+        x, y, w, h = r["kutu"]
+        for d_ad, d_roi in donusumler(resimler[r["resim"]][y: y + h, x: x + w], rng).items():
+            sorgular.setdefault(d_ad, []).append(tamamla(vektorler_roi(d_roi), ort, std))
+    d_adlari = list(sorgular)
+    yaz("## Yakınlık ölçütünün sınanması: değiştirilmiş ROI aslını buluyor mu?")
+    yaz()
+    yaz(f"Her ROI değiştirilip (karartma, gürültü, döndürme, küçültme) vektörü yeniden çıkarıldı. Bu vektöre "
+        f"{len(rois)} asıl ROI içinde en yakın olan kendi aslıysa doğru sayıldı. Hücrelerde {len(rois)} ROI'den "
+        f"kaçının aslını bulduğu yüzde olarak yazıyor; rastgele seçim %{100 / len(rois):.0f} verir.")
+    yaz()
+    yaz("| Öznitelik | Ölçüt | " + " | ".join(d_adlari) + " |")
+    yaz("|---|---|" + "---|" * len(d_adlari))
+    for anahtar, ad in OZNITELIKLER:
+        for olcut_adi, olcut in OLCUTLER.items():
+            if not olcut_uygun(anahtar, olcut_adi):
+                continue
+            hucreler = []
+            for d_ad in d_adlari:
+                dogru = 0
+                for i, q in enumerate(sorgular[d_ad]):
+                    uzak = [olcut(q[anahtar], r["v"][anahtar]) for r in rois]
+                    dogru += int(np.argmin(uzak)) == i
+                hucreler.append(f"%{100 * dogru / len(rois):.0f}")
+            yaz(f"| {ad} | {olcut_adi} | " + " | ".join(hucreler) + " |")
+    yaz()
+
     # her oznitelik ve olcut icin ayirma basarisi
     yaz("## Hangi öznitelik + ölçüt bıçakları ayırıyor?")
     yaz()
-    yaz("- **1-NN doğruluğu:** her ROI'ye kendisi hariç en yakın ROI bulunur; sınıfı aynıysa doğru. %50 rastgele tahmin düzeyi.")
+    yaz("- **1-NN doğruluğu:** her ROI'ye kendisi hariç en yakın ROI bulunur; sınıfı aynıysa doğru. "
+        "İki sınıf eşit büyüklükte olduğu için rastgele tahmin yaklaşık %50 verir.")
     yaz("- **İç / arası oranı:** aynı sınıftaki ROI'ler arası ortalama uzaklık ÷ farklı sınıflar arası ortalama uzaklık. "
         "1'den ne kadar küçükse sınıflar o kadar iyi ayrışıyor.")
     yaz()
     yaz("| Öznitelik | Ölçüt | 1-NN doğruluğu | İç / arası oranı |")
     yaz("|---|---|---|---|")
     en_iyi = None
-    for anahtar, ad in (("renk", "Renk histogramı"), ("lbp", "LBP histogramı"), ("hog", "HOG"),
-                        ("diger_z", "Diğer (standart)"), ("birlesik", "Birleşik")):
+    for anahtar, ad in OZNITELIKLER:
         V = [r["v"][anahtar] for r in rois]
         for olcut_adi, olcut in OLCUTLER.items():
-            if olcut_adi in HISTOGRAM_OLCUTLERI and anahtar in ("diger_z", "birlesik"):
-                continue  # bu vektorlerde negatif degerler var
+            if not olcut_uygun(anahtar, olcut_adi):
+                continue
             dogruluk, oran, D = degerlendir(V, siniflar, olcut)
             yaz(f"| {ad} | {olcut_adi} | %{100 * dogruluk:.1f} | {oran:.3f} |")
             if en_iyi is None or (dogruluk, -oran) > (en_iyi[0], -en_iyi[1]):
@@ -379,7 +481,7 @@ def calistir():
     yaz(f"En iyi sonuç: **{en_iyi[2]} + {en_iyi[3]}** (1-NN %{100 * en_iyi[0]:.1f}, oran {en_iyi[1]:.3f}).")
     yaz()
     yaz("`uzaklik_matrisi_birlesik_kosinus.png`: birleşik vektörün kosinüs uzaklık matrisi. Önce bıçaklar, sonra diğer "
-        "bölgeler sıralı; beyaz çizgiler iki grubu ayırıyor. Koyu hücre = yakın.")
+        "bölgeler sıralı; beyaz çizgiler iki grubu ayırıyor. Açık (sarı) hücre = yakın, koyu = uzak.")
 
     with open(os.path.join(SONUC, "rapor.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(rapor) + "\n")
